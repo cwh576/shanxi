@@ -41,6 +41,7 @@
       compareLoadMode: '24',
       compareRows: [],
       quant3Rows: [],
+      quant3ImportNotice: '',
       quant3User: '',
       quant3Month: ''
     },
@@ -1522,6 +1523,7 @@
           <div class="group"><label>用户</label><select id="${cfg.userSelectId}">${users.length ? users.map((u) => `<option value="${esc(u)}" ${u === selection.user ? 'selected' : ''}>${esc(u)}</option>`).join('') : '<option value="">暂无数据</option>'}</select></div>
           <div class="group"><label>月份</label><select id="${cfg.monthSelectId}">${monthOptions.length ? monthOptions.map((m) => `<option value="${esc(m)}" ${m === selection.month ? 'selected' : ''}>${m === QUANT_ALL_MONTH_VALUE ? '加总' : esc(m)}</option>`).join('') : '<option value="">暂无数据</option>'}</select></div>
         </div>
+        ${state.ui.quant3ImportNotice ? `<div class="note" role="status">${esc(state.ui.quant3ImportNotice)}</div>` : ''}
       </div>
       <div class="grid-3">
         <div class="kpi"><div class="label">评估得分</div><div class="value">${score}</div><div class="sub">满分 100</div></div>
@@ -1910,6 +1912,43 @@
     return sortLoadRecordsByUserDate([...byUserAndDate.values()]);
   }
 
+  function mergeQuantLoadRecords(existingRecords, importedRecords) {
+    const records = new Map();
+    let duplicatePoints = 0;
+    let updatedPoints = 0;
+    const userDateKey = (row) => JSON.stringify([normalizeCellText(row.userName), parseDateMaybe(row.date)]);
+    const importedDays = new Set((importedRecords || []).map(userDateKey));
+    // Older versions saved totals for several meters in one row. Replace those
+    // totals on reimport because their individual meter values cannot be recovered.
+    const existing = (existingRecords || []).filter((row) => !(String(row.contractNo || '').includes('、') && importedDays.has(userDateKey(row))));
+    const add = (row, countChanges) => {
+      const userName = normalizeCellText(row.userName || '');
+      const date = parseDateMaybe(row.date || '');
+      if (!userName || !/^\d{4}-\d{2}-\d{2}$/.test(date)) return;
+      const accountNo = normalizeCellText(row.accountNo || '');
+      const contractNo = normalizeCellText(row.contractNo || '');
+      const key = JSON.stringify([userName, accountNo, contractNo, date]);
+      const points = resampleSeriesExact(row.points || [], 96);
+      if (!records.has(key)) records.set(key, { ...row, userName, accountNo, contractNo, date, points: Array(96).fill(0), pointMask: Array(96).fill(false) });
+      const item = records.get(key);
+      for (let i = 0; i < 96; i++) {
+        if (row.pointMask && !row.pointMask[i]) continue;
+        const value = Number(points[i]);
+        if (!Number.isFinite(value)) continue;
+        if (countChanges && item.pointMask[i]) {
+          if (item.points[i] === value) duplicatePoints++;
+          else updatedPoints++;
+        }
+        item.points[i] = value;
+        item.pointMask[i] = true;
+      }
+      item.dailyTotal = round(item.points.reduce((sum, value) => sum + value, 0), 6);
+    };
+    existing.forEach((row) => add(row, false));
+    (importedRecords || []).forEach((row) => add(row, true));
+    return { records: sortLoadRecordsByUserDate([...records.values()]), duplicatePoints, updatedPoints };
+  }
+
   function mergeMonthlyEntries(existingEntries, importedEntries) {
     const byMonth = new Map();
     for (const item of existingEntries || []) {
@@ -2273,6 +2312,7 @@
       const clearQuantLoad = document.querySelector('[data-clear-quant-load]');
       if (clearQuantLoad) clearQuantLoad.addEventListener('click', () => {
         state.ui[keys.rows] = [];
+        state.ui.quant3ImportNotice = '';
         state.ui[keys.user] = '';
         state.ui[keys.month] = '';
         persist();
@@ -3262,9 +3302,9 @@
     ];
   }
 
-  async function parseLoadWorkbook(buf, sourceName = '') {
+  async function parseLoadWorkbook(buf, sourceName = '', options = {}) {
     const tables = await readSpreadsheetTables(buf, sourceName);
-    const candidates = selectLoadCandidates(tables, sourceName);
+    const candidates = selectLoadCandidates(tables, sourceName, options);
     if (!candidates.length) throw new Error('没有识别到可用负荷数据');
     const workbookUserName = inferUserNameFromWorkbook(tables, sourceName);
     const workbookAccountNo = inferAccountNoFromWorkbook(tables);
@@ -3276,6 +3316,8 @@
     return {
       headers: candidates[0].headers || defaultLoadHeaders(),
       records,
+      duplicatePoints: candidates.reduce((sum, candidate) => sum + (candidate.duplicatePoints || 0), 0),
+      updatedPoints: candidates.reduce((sum, candidate) => sum + (candidate.updatedPoints || 0), 0),
       sourceName: candidates.length > 1 ? '多工作表负荷数据' : (isGenericUserName(candidates[0].sourceName) ? workbookUserName : (candidates[0].sourceName || sourceName))
     };
   }
@@ -3527,7 +3569,20 @@
   }
 
   function build96FromTimedPairs(pairs, options = {}) {
-    const valid = (pairs || []).filter((p) => Number.isFinite(p?.mins) && Number.isFinite(p?.value));
+    let valid = (pairs || []).filter((p) => Number.isFinite(p?.mins) && Number.isFinite(p?.value));
+    let duplicatePoints = 0;
+    let updatedPoints = 0;
+    if (options.deduplicate) {
+      const byTime = new Map();
+      for (const pair of valid) {
+        if (byTime.has(pair.mins)) {
+          if (byTime.get(pair.mins).value === pair.value) duplicatePoints++;
+          else updatedPoints++;
+        }
+        byTime.set(pair.mins, pair);
+      }
+      valid = [...byTime.values()];
+    }
     if (!valid.length) return { points: [], validCount: 0 };
     const uniqueMins = [...new Set(valid.map((p) => p.mins))].sort((a, b) => a - b);
     const diffs = uniqueMins.slice(1).map((mins, idx) => mins - uniqueMins[idx]).filter((d) => d > 0 && d % 15 === 0);
@@ -3557,7 +3612,7 @@
         counts[idx] += 1;
       }
     }
-    return { points: points.map((v) => v ?? 0), validCount: counts.filter(Boolean).length };
+    return { points: points.map((v) => v ?? 0), pointMask: counts.map(Boolean), validCount: counts.filter(Boolean).length, duplicatePoints, updatedPoints };
   }
 
   function extractWideLoadPoints(row, pointCols, headerRow) {
@@ -3619,7 +3674,7 @@
 
   function inferUserNameFromSource(sourceName = '') {
     const parts = String(sourceName || '').replace(/\\/g, '/').split('/').filter(Boolean);
-    const base = (parts[parts.length - 1] || '').replace(/\.[^.]+$/, '');
+    const base = (parts[parts.length - 1] || '').replace(/\.[^.]+$/, '').replace(/\s*[（(]\d+[）)]$/, '');
     const baseCandidate = base
       .replace(/\d{4}[-_./年]\d{1,2}[-_./月]\d{1,2}.*$/g, '')
       .replace(/用电明细|曲线数据|负荷数据/g, '')
@@ -3671,7 +3726,7 @@
   function cleanUserNameCandidate(value) {
     const s = normalizeCellText(value).replace(/^[：:\s]+|[：:\s]+$/g, '').trim();
     if (!s || s.length < 2 || s.length > 80) return '';
-    if (/^\d+$/.test(s) || /^\d{4}[-/.年]/.test(s) || /^\d{1,2}[:：]\d{2}/.test(s)) return '';
+    if (Number.isFinite(Number(s.replace(/,/g, ''))) || /^\d{4}[-/.年]/.test(s) || /^\d{1,2}[:：]\d{2}/.test(s)) return '';
     if (/日期|时间|时点|电量|负荷|合计|求和项|户号|编号|序号|计量点|市场成员名称|用户名称|客户名称|用电单元名称|sheet|kwh|mwh/i.test(s)) return '';
     return s;
   }
@@ -3756,7 +3811,7 @@
     return selectLoadCandidates(tables, sourceName)[0] || null;
   }
 
-  function selectLoadCandidates(tables, sourceName = '') {
+  function selectLoadCandidates(tables, sourceName = '', options = {}) {
     const preferred = (tables || []).filter((table) => /15min/i.test(String(table?.name || '')));
     const scanTables = preferred.length ? preferred : (tables || []);
     const candidates = [];
@@ -3766,13 +3821,13 @@
       if (canonical && (!best || canonical.score > best.score)) best = canonical;
       const wide = parseWideLoadTable(table, sourceName);
       if (wide && (!best || wide.score > best.score)) best = wide;
-      const interval = parseIntervalLoadTable(table, sourceName);
+      const interval = parseIntervalLoadTable(table, sourceName, options);
       if (interval && (!best || interval.score > best.score)) best = interval;
-      const long = parseLongLoadTable(table, sourceName);
+      const long = parseLongLoadTable(table, sourceName, options);
       if (long && (!best || long.score > best.score)) best = long;
       if (best) candidates.push(best);
     }
-    return candidates.sort((a, b) => Number(b.score || 0) - Number(a.score || 0));
+    return options.deduplicate ? candidates : candidates.sort((a, b) => Number(b.score || 0) - Number(a.score || 0));
   }
 
   function parseCanonicalLoadTable(table, sourceName = '') {
@@ -3825,6 +3880,7 @@
         signed: meta.signedCol >= 0 ? normalizeCellText(row[meta.signedCol]) : '',
         meterType: meta.unitCol >= 0 ? normalizeCellText(row[meta.unitCol]) : '',
         dailyTotal: chooseLoadDailyTotal(rawTotal, pointTotal),
+        pointMask: extracted.pointMask,
         points
       });
     }
@@ -3889,6 +3945,7 @@
         signed: signedCol >= 0 ? normalizeCellText(row[signedCol]) : '',
         meterType: unitCol >= 0 ? normalizeCellText(row[unitCol]) : '',
         dailyTotal: chooseLoadDailyTotal(total, pointTotal),
+        pointMask: extracted.pointMask,
         points
       });
     }
@@ -3901,7 +3958,7 @@
     };
   }
 
-  function parseIntervalLoadTable(table, sourceName = '') {
+  function parseIntervalLoadTable(table, sourceName = '', options = {}) {
     const rows = Array.isArray(table?.rows) ? table.rows : [];
     if (!rows.length) return null;
     const matrix = tableToMatrix(table);
@@ -3927,9 +3984,14 @@
     }
     const records = [];
     const tableUserName = inferUserNameFromTable(table) || inferUserNameFromSource(sourceName);
+    let duplicatePoints = 0;
+    let updatedPoints = 0;
     for (const [date, items] of grouped.entries()) {
       items.sort((a, b) => a.mins - b.mins);
-      const points = build96FromTimedPairs(items, { preferExactTime: true }).points;
+      const timed = build96FromTimedPairs(items, { preferExactTime: true, deduplicate: options.deduplicate });
+      const points = timed.points;
+      duplicatePoints += timed.duplicatePoints || 0;
+      updatedPoints += timed.updatedPoints || 0;
       if (points.length < 96) continue;
       const mwhPoints = points.map((v) => round(Number(v || 0) / 1000, 6));
       records.push({
@@ -3940,6 +4002,7 @@
         signed: '',
         meterType: '',
         dailyTotal: round(mwhPoints.reduce((a, b) => a + Number(b || 0), 0), 6),
+        pointMask: timed.pointMask,
         points: mwhPoints
       });
     }
@@ -3948,6 +4011,8 @@
       headers: defaultLoadHeaders(),
       records,
       sourceName: tableUserName,
+      duplicatePoints,
+      updatedPoints,
       score: records.length * 180 + sheetNameBonus(table?.name) + 12000
     };
   }
@@ -4004,7 +4069,7 @@
     return -1;
   }
 
-  function parseLongLoadTable(table, sourceName = '') {
+  function parseLongLoadTable(table, sourceName = '', options = {}) {
     if (/15min/i.test(String(table?.name || ''))) return null;
     const rows = Array.isArray(table?.rows) ? table.rows : [];
     const matrix = tableToMatrix(table);
@@ -4024,11 +4089,13 @@
         const identityName = meta.identityCol >= 0 ? cleanIdentifier(row[meta.identityCol]) : '';
         const userName = rowUserName || identityName || tableUserName;
         if (!userName || isGenericUserName(userName) || !/^\d{4}-\d{2}-\d{2}$/.test(date) || !Number.isFinite(mins) || !Number.isFinite(n)) continue;
-        const key = `${userName}__${date}`;
+        const rowAccount = meta.accountCol >= 0 ? cleanIdentifier(row[meta.accountCol]) : accountNo;
+        const meterNo = meta.meterCol >= 0 ? cleanIdentifier(row[meta.meterCol]) : identityName;
+        const key = options.deduplicate ? JSON.stringify([userName, rowAccount, meterNo, date]) : `${userName}__${date}`;
         if (!grouped.has(key)) {
           grouped.set(key, {
             userName,
-            accountNo: meta.accountCol >= 0 ? cleanIdentifier(row[meta.accountCol]) : accountNo,
+            accountNo: rowAccount,
             contractNo: meta.meterCol >= 0 ? cleanIdentifier(row[meta.meterCol]) : identityName,
             date,
             items: [],
@@ -4037,15 +4104,18 @@
         }
         const item = grouped.get(key);
         if (!item.accountNo && meta.accountCol >= 0) item.accountNo = cleanIdentifier(row[meta.accountCol]);
-        const meterNo = meta.meterCol >= 0 ? cleanIdentifier(row[meta.meterCol]) : '';
         if (meterNo) item.meterNos.add(meterNo);
         item.items.push({ mins, value: n });
       }
       const records = [];
+      let duplicatePoints = 0;
+      let updatedPoints = 0;
       for (const item of grouped.values()) {
         item.items.sort((a, b) => a.mins - b.mins);
-      const timedPoints = build96FromTimedPairs(item.items, { startAtTime: tableTimeStartsAtZero, preferExactTime: true });
-        if (timedPoints.validCount < 24) continue;
+        const timedPoints = build96FromTimedPairs(item.items, { startAtTime: tableTimeStartsAtZero, preferExactTime: true, deduplicate: options.deduplicate });
+        if (timedPoints.validCount < (options.deduplicate ? 1 : 24)) continue;
+        duplicatePoints += timedPoints.duplicatePoints || 0;
+        updatedPoints += timedPoints.updatedPoints || 0;
         const points = normalizeLoadPoints(timedPoints.points, `${table?.name || ''} ${meta.valueHeader || ''}`, sourceName);
         records.push({
           userName: item.userName,
@@ -4055,6 +4125,7 @@
           signed: '',
           meterType: '',
           dailyTotal: round(points.reduce((a, b) => a + Number(b || 0), 0), 6),
+          pointMask: timedPoints.pointMask,
           points
         });
       }
@@ -4064,6 +4135,8 @@
           headers: defaultLoadHeaders(),
           records,
           sourceName: userCount > 1 ? '多用户负荷数据' : records[0].userName,
+          duplicatePoints,
+          updatedPoints,
           score: records.length * 120 + userCount * 500 + sheetNameBonus(table?.name) + 8000
         };
       }
@@ -4095,9 +4168,13 @@
     }
     if (!grouped.size) return null;
     const records = [];
+    let duplicatePoints = 0;
+    let updatedPoints = 0;
     for (const [date, items] of grouped.entries()) {
       items.sort((a, b) => a.mins - b.mins);
-      const timedPoints = build96FromTimedPairs(items, { preferExactTime: /15min/i.test(String(table?.name || '')) });
+      const timedPoints = build96FromTimedPairs(items, { preferExactTime: /15min/i.test(String(table?.name || '')), deduplicate: options.deduplicate });
+      duplicatePoints += timedPoints.duplicatePoints || 0;
+      updatedPoints += timedPoints.updatedPoints || 0;
       const rawPoints = timedPoints.validCount >= 8 ? timedPoints.points : items.map((it) => it.value);
       const expectedPoints = Number.isFinite(interval) ? 1440 / interval : rawPoints.length;
       const availablePoints = timedPoints.validCount || rawPoints.length;
@@ -4110,7 +4187,8 @@
         date,
         signed: '',
         meterType: '',
-          dailyTotal: round(points.reduce((a, b) => a + Number(b || 0), 0), 6),
+        dailyTotal: round(points.reduce((a, b) => a + Number(b || 0), 0), 6),
+        pointMask: timedPoints.validCount >= 8 ? timedPoints.pointMask : undefined,
         points
       });
     }
@@ -4118,6 +4196,8 @@
       headers: defaultLoadHeaders(),
       records,
       sourceName: tableUserName,
+      duplicatePoints,
+      updatedPoints,
       score: records.length * 80 + sheetNameBonus(table?.name) + (timeCol >= 0 ? 20 : 0)
     };
   }
@@ -5405,7 +5485,7 @@
     const keys = quantStateKeys(kind);
     const files = [...(e.target.files || [])];
     if (!files.length) return;
-    Promise.all(files.map((file) => file.arrayBuffer().then((buf) => parseLoadWorkbook(buf, file.name)).catch((err) => ({ error: err, file: file.name })))).then((results) => {
+    Promise.all(files.map((file) => file.arrayBuffer().then((buf) => parseLoadWorkbook(buf, file.name, { deduplicate: true })).catch((err) => ({ error: err, file: file.name })))).then((results) => {
       const merged = [];
       const failures = [];
       for (const result of results) {
@@ -5413,7 +5493,11 @@
         else merged.push(...(result.records || []));
       }
       if (!merged.length) throw new Error(failures[0] || '没有识别到可用负荷数据');
-      state.ui[keys.rows] = mergeLoadRecordsByUserDate(state.ui[keys.rows] || [], merged);
+      const combined = mergeQuantLoadRecords(state.ui[keys.rows] || [], merged);
+      state.ui[keys.rows] = combined.records;
+      const duplicatePoints = combined.duplicatePoints + results.reduce((sum, result) => sum + (result.duplicatePoints || 0), 0);
+      const updatedPoints = combined.updatedPoints + results.reduce((sum, result) => sum + (result.updatedPoints || 0), 0);
+      state.ui.quant3ImportNotice = `已导入 ${results.filter((result) => !result.error).length} 个文件，过滤 ${duplicatePoints} 个重复时点。不同计量点分别保留并汇总。${updatedPoints ? `同一计量点有 ${updatedPoints} 个时点电量不一致，已采用后导入的非空值。` : ''}`;
       const firstGroup = quantAnalysisGroups(kind)[0];
       if (firstGroup) {
         state.ui[keys.user] = firstGroup.userName;
