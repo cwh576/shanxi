@@ -3676,9 +3676,13 @@
     const parts = String(sourceName || '').replace(/\\/g, '/').split('/').filter(Boolean);
     const base = (parts[parts.length - 1] || '').replace(/\.[^.]+$/, '').replace(/\s*[（(]\d+[）)]$/, '');
     const baseCandidate = base
+      .replace(/(?:\s+\.?|\.)xlsx?$/i, '')
+      .replace(/(?:\d{4}|\d{2})\s*年\s*(?:1[0-2]|0?[1-9])\s*月(?:\s*\d{1,2}\s*日)?/g, '')
       .replace(/\d{4}[-_./年]\d{1,2}[-_./月]\d{1,2}.*$/g, '')
-      .replace(/用电明细|曲线数据|负荷数据/g, '')
-      .trim();
+      .replace(/(?:19|20)\d{2}[-_.](?:1[0-2]|0?[1-9])(?=$|[^\d])/g, '')
+      .replace(/(^|[^\d])(?:1[0-2]|0?[1-9])\s*月/g, '$1')
+      .replace(/(?:用电明细|曲线(?:数据)?|负荷数据)+$/g, '')
+      .replace(/^[\s_.-]+|[\s_.-]+$/g, '');
     if (baseCandidate && !/^曲线导出|^导入|^sheet/i.test(baseCandidate)) return baseCandidate;
     for (let i = parts.length - 2; i >= 0; i--) {
       const p = parts[i].replace(/\.[^.]+$/, '');
@@ -3690,24 +3694,32 @@
 
   function inferUserNameFromWorkbook(tables, sourceName = '') {
     const sourceNameGuess = inferUserNameFromSource(sourceName);
-    if (!isGenericUserName(sourceNameGuess)) return sourceNameGuess;
     for (const table of tables || []) {
       const fromTable = inferUserNameFromTable(table);
       if (!isGenericUserName(fromTable)) return fromTable;
     }
+    if (!isGenericUserName(sourceNameGuess)) return sourceNameGuess;
     const account = inferAccountNoFromWorkbook(tables);
     return account ? `户号${account}` : sourceNameGuess;
   }
 
   function inferUserNameFromTable(table) {
     const matrix = tableToMatrix(table);
-    const labelPattern = /用户名称|客户名称|用电客户|市场成员名称|企业名称|户名|名称/;
     for (let r = 0; r < Math.min(matrix.length, 30); r++) {
       const row = matrix[r] || [];
+      // A data table's name belongs to the same column, never a neighboring field.
+      if (findHeaderColumn(row, /^(日期|用电日期|数据日期)$/) >= 0 && findLoadUserColumn(row) >= 0) {
+        for (let next = r + 1; next < Math.min(matrix.length, r + 31); next++) {
+          const name = loadRowUserName(matrix[next], row);
+          if (name) return name;
+        }
+        continue;
+      }
       for (let c = 0; c < row.length; c++) {
         const text = normalizeCellText(row[c]);
-        if (!labelPattern.test(text)) continue;
-        const candidates = [row[c + 1], row[c + 2], matrix[r + 1]?.[c], matrix[r + 1]?.[c + 1]];
+        const label = text.match(/^(市场成员名称|用户名称|客户名称|用电客户|企业名称|户名|名称|(?:用电|用户|客户)单元名称)\s*[:：]?\s*(.*)$/);
+        if (!label) continue;
+        const candidates = label[2] ? [label[2]] : [row[c + 1], matrix[r + 1]?.[c]];
         for (const candidate of candidates) {
           const cleaned = cleanUserNameCandidate(candidate);
           if (cleaned) return cleaned;
@@ -3727,8 +3739,43 @@
     const s = normalizeCellText(value).replace(/^[：:\s]+|[：:\s]+$/g, '').trim();
     if (!s || s.length < 2 || s.length > 80) return '';
     if (Number.isFinite(Number(s.replace(/,/g, ''))) || /^\d{4}[-/.年]/.test(s) || /^\d{1,2}[:：]\d{2}/.test(s)) return '';
-    if (/日期|时间|时点|电量|负荷|合计|求和项|户号|编号|序号|计量点|市场成员名称|用户名称|客户名称|用电单元名称|sheet|kwh|mwh/i.test(s)) return '';
+    if (/^(?:普通工业|大工业|一般工商业|工商业|居民|农业)?计量点(?:\d+)?$/.test(s)) return '';
+    if (/日期|时间|时点|电量|负荷|合计|求和项|户号|编号|序号|市场成员名称|用户名称|客户名称|(?:用电|用户|客户)单元名称|所属交易单元名称|sheet|kwh|mwh/i.test(s)) return '';
     return s;
+  }
+
+  function loadUserNamePatterns() {
+    return [
+      /^(市场成员名称|用户名称|客户名称|用电客户|企业名称|户名|名称)$/,
+      /^(用电|用户|客户)单元名称$/
+    ];
+  }
+
+  function findLoadUserColumn(headerRow) {
+    for (const pattern of loadUserNamePatterns()) {
+      const col = findHeaderColumn(headerRow, pattern);
+      if (col >= 0) return col;
+    }
+    return -1;
+  }
+
+  function loadRowUserName(row, headerRow) {
+    for (const pattern of loadUserNamePatterns()) {
+      for (let col = 0; col < (headerRow || []).length; col++) {
+        if (!pattern.test(normalizeCellText(headerRow[col]).replace(/\s+/g, ''))) continue;
+        const name = cleanUserNameCandidate(row?.[col]);
+        if (name) return name;
+      }
+    }
+    return '';
+  }
+
+  function isLoadTotalRow(row, headerRow) {
+    return (headerRow || []).some((header, col) => {
+      const text = normalizeCellText(header).replace(/\s+/g, '');
+      return (loadUserNamePatterns().some((pattern) => pattern.test(text)) || /^(日期|用电日期|数据日期)$/.test(text))
+        && /^(总计|合计|小计)$/.test(normalizeCellText(row?.[col]));
+    });
   }
 
   function findHeaderColumn(headerRow, pattern) {
@@ -3833,11 +3880,12 @@
   function parseCanonicalLoadTable(table, sourceName = '') {
     const matrix = tableToMatrix(table);
     if (!matrix.length) return null;
+    const tableUserName = inferUserNameFromTable(table) || inferUserNameFromSource(sourceName);
     let headerIndex = -1;
     let meta = null;
     for (let r = 0; r < Math.min(matrix.length, 20); r++) {
       const headerRow = matrix[r] || [];
-      const userCol = findHeaderColumn(headerRow, /^(市场成员名称|用户名称|客户名称|用电客户|企业名称|户名|名称)$/);
+      const userCol = findLoadUserColumn(headerRow);
       const dateCol = findHeaderColumn(headerRow, /^(日期|用电日期|数据日期)$/);
       const pointCols = [];
       headerRow.forEach((v, idx) => { if (isLoadPointHeader(v)) pointCols.push(idx); });
@@ -3861,7 +3909,8 @@
     let carryDate = '';
     for (let r = headerIndex + 1; r < matrix.length; r++) {
       const row = matrix[r] || [];
-      const userName = cleanUserNameCandidate(row[meta.userCol]);
+      if (isLoadTotalRow(row, matrix[headerIndex])) continue;
+      const userName = loadRowUserName(row, matrix[headerIndex]) || tableUserName;
       if (!userName || /^总计|合计$/i.test(userName)) continue;
       const parsedDate = parseDateMaybe(row[meta.dateCol]);
       if (/^\d{4}-\d{2}-\d{2}$/.test(parsedDate)) carryDate = parsedDate;
@@ -3912,7 +3961,6 @@
     }
     if (pointCols.length < 8) return null;
     const headerRow = matrix[headerIndex] || [];
-    const userCol = findHeaderColumn(headerRow, /^(市场成员名称|用户名称|客户名称|用电客户|企业名称|户名|名称)$/);
     const accountCol = findHeaderColumn(headerRow, /^户号$/);
     const meterCol = findHeaderColumn(headerRow, /^(计量点|计量点编号|计量点号)$/);
     const dateHeaderCol = findHeaderColumn(headerRow, /^(日期|用电日期|数据日期)$/);
@@ -3924,13 +3972,13 @@
     for (let r = headerIndex + 1; r < matrix.length; r++) {
       const row = matrix[r] || [];
       if (!row.some((v) => v !== null && v !== undefined && v !== '')) continue;
+      if (isLoadTotalRow(row, headerRow)) continue;
       const dateCol = dateHeaderCol >= 0 ? dateHeaderCol : row.findIndex((v) => isDateLikeValue(v));
       const parsedDate = parseDateMaybe(dateCol >= 0 ? row[dateCol] : row[0]);
       if (/^\d{4}-\d{2}-\d{2}$/.test(parsedDate)) carryDate = parsedDate;
       const date = /^\d{4}-\d{2}-\d{2}$/.test(parsedDate) ? parsedDate : carryDate;
       if (!date || !/^\d{4}-\d{2}-\d{2}$/.test(date)) continue;
-      const rowUserName = userCol >= 0 ? cleanUserNameCandidate(row[userCol]) : '';
-      if (userCol >= 0 && !rowUserName) continue;
+      const rowUserName = loadRowUserName(row, headerRow);
       if (/^总计|合计$/i.test(rowUserName)) continue;
       const extracted = extractWideLoadPoints(row, pointCols, matrix[headerIndex]);
       if (extracted.validCount < Math.max(8, Math.floor(pointCols.length * 0.5))) continue;
@@ -4020,7 +4068,8 @@
   function findLongLoadHeaderMeta(matrix) {
     for (let r = 0; r < Math.min(matrix.length, 30); r++) {
       const row = matrix[r] || [];
-      const userCol = findCombinedHeaderColumn(matrix, r, /^(市场成员名称|用户名称|客户名称|用电客户|企业名称|户名|名称)$/);
+      const nameHeaders = row.map((_, col) => combinedHeaderText(matrix, r, col));
+      const userCol = findLoadUserColumn(nameHeaders);
       const identityCol = findCombinedHeaderColumn(matrix, r, /电能表资产号|电表资产号|资产号|表号|电能表编号/);
       const dateCol = findCombinedHeaderColumn(matrix, r, /^(日期|用电日期|数据日期)$/);
       const timeCol = findCombinedHeaderColumn(matrix, r, /^(时点|时间|时段|数据时间|采集时间)$/);
@@ -4040,6 +4089,7 @@
         return {
           headerIndex: r,
           userCol,
+          nameHeaders,
           identityCol,
           dateCol,
           timeCol,
@@ -4085,9 +4135,9 @@
         const date = parseDateMaybe(row[meta.dateCol]);
         const mins = parseTimeMinutes(row[meta.timeCol]);
         const n = parseLoadNumber(row[meta.valueCol]);
-        const rowUserName = meta.userCol >= 0 ? cleanUserNameCandidate(row[meta.userCol]) : '';
+        const rowUserName = loadRowUserName(row, meta.nameHeaders);
         const identityName = meta.identityCol >= 0 ? cleanIdentifier(row[meta.identityCol]) : '';
-        const userName = rowUserName || identityName || tableUserName;
+        const userName = rowUserName || (!isGenericUserName(tableUserName) ? tableUserName : identityName);
         if (!userName || isGenericUserName(userName) || !/^\d{4}-\d{2}-\d{2}$/.test(date) || !Number.isFinite(mins) || !Number.isFinite(n)) continue;
         const rowAccount = meta.accountCol >= 0 ? cleanIdentifier(row[meta.accountCol]) : accountNo;
         const meterNo = meta.meterCol >= 0 ? cleanIdentifier(row[meta.meterCol]) : identityName;
