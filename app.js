@@ -2,6 +2,7 @@
   const STORAGE_KEY = 'shanxi-electric-dashboard-v2';
   const DATA_STORAGE_KEY = `${STORAGE_KEY}-data`;
   const UI_STORAGE_KEY = `${STORAGE_KEY}-ui`;
+  const ASSESSMENT_VERSION = '2026.12.05.2';
   const defaults = window.APP_DATA || {};
   const state = {
     tab: 'longTerm',
@@ -98,6 +99,7 @@
 
   hydrate();
   ensureDataShape();
+  migrateQuantUserNames();
   ensureSelections();
   persistStartupMigration();
   bindGlobalEvents();
@@ -666,6 +668,35 @@
     if (state.ui.storageSchemaVersion === version) return;
     state.ui.storageSchemaVersion = version;
     persistDataNow();
+  }
+
+  function migrateQuantUserNames() {
+    const existing = state.ui.quant3Rows || [];
+    let renamed = 0;
+    const aliases = new Map();
+    const rows = existing.map((row) => {
+      const userName = normalizeLegacyQuantUserName(row);
+      if (userName === row.userName) return row;
+      renamed++;
+      aliases.set(row.userName, userName);
+      return { ...row, userName, userNameSource: 'file', originalUserName: row.originalUserName || row.userName };
+    });
+    if (!renamed) return false;
+    state.ui.quant3Rows = mergeQuantLoadRecords([], rows).records;
+    state.ui.quant3User = aliases.get(state.ui.quant3User) || state.ui.quant3User;
+    state.ui.quant3ImportNotice = `已自动修正 ${aliases.size} 个含月份的旧用户名，按用户归并历史月份并过滤重复时点。`;
+    persistNow();
+    return true;
+  }
+
+  function normalizeLegacyQuantUserName(row) {
+    const name = normalizeCellText(row.userName || '');
+    // Explicit names read from Excel must retain their original meaning.
+    if (row.userNameSource === 'table') return name;
+    // Only migrate the old filename fallback shape, not arbitrary business names.
+    if (!/(?:(?:\d{4}|\d{2})年)?(?:1[0-2]|0?[1-9])月(?:\d{1,2}日)?曲线(?:数据)?(?:\s*\.?xlsx?)?(?:\s*[（(]\d+[）)])?$/i.test(name)) return name;
+    const normalized = inferUserNameFromSource(`${name}.xlsx`);
+    return normalized && !isGenericUserName(normalized) ? normalized : name;
   }
 
   function setImportFeedback(status = '', detail = '', preview = '') {
@@ -1524,6 +1555,7 @@
           <div class="group"><label>月份</label><select id="${cfg.monthSelectId}">${monthOptions.length ? monthOptions.map((m) => `<option value="${esc(m)}" ${m === selection.month ? 'selected' : ''}>${m === QUANT_ALL_MONTH_VALUE ? '加总' : esc(m)}</option>`).join('') : '<option value="">暂无数据</option>'}</select></div>
         </div>
         ${state.ui.quant3ImportNotice ? `<div class="note" role="status">${esc(state.ui.quant3ImportNotice)}</div>` : ''}
+        <div class="hint" id="quantImportVersion">评估版本：${ASSESSMENT_VERSION}</div>
       </div>
       <div class="grid-3">
         <div class="kpi"><div class="label">评估得分</div><div class="value">${score}</div><div class="sub">满分 100</div></div>
@@ -1916,13 +1948,13 @@
     const records = new Map();
     let duplicatePoints = 0;
     let updatedPoints = 0;
-    const userDateKey = (row) => JSON.stringify([normalizeCellText(row.userName), parseDateMaybe(row.date)]);
+    const userDateKey = (row) => JSON.stringify([normalizeLegacyQuantUserName(row), parseDateMaybe(row.date)]);
     const importedDays = new Set((importedRecords || []).map(userDateKey));
     // Older versions saved totals for several meters in one row. Replace those
     // totals on reimport because their individual meter values cannot be recovered.
     const existing = (existingRecords || []).filter((row) => !(String(row.contractNo || '').includes('、') && importedDays.has(userDateKey(row))));
     const add = (row, countChanges) => {
-      const userName = normalizeCellText(row.userName || '');
+      const userName = normalizeLegacyQuantUserName(row);
       const date = parseDateMaybe(row.date || '');
       if (!userName || !/^\d{4}-\d{2}-\d{2}$/.test(date)) return;
       const accountNo = normalizeCellText(row.accountNo || '');
@@ -1931,6 +1963,7 @@
       const points = resampleSeriesExact(row.points || [], 96);
       if (!records.has(key)) records.set(key, { ...row, userName, accountNo, contractNo, date, points: Array(96).fill(0), pointMask: Array(96).fill(false) });
       const item = records.get(key);
+      if (row.userNameSource) item.userNameSource = row.userNameSource;
       for (let i = 0; i < 96; i++) {
         if (row.pointMask && !row.pointMask[i]) continue;
         const value = Number(points[i]);
@@ -3880,7 +3913,8 @@
   function parseCanonicalLoadTable(table, sourceName = '') {
     const matrix = tableToMatrix(table);
     if (!matrix.length) return null;
-    const tableUserName = inferUserNameFromTable(table) || inferUserNameFromSource(sourceName);
+    const namedUser = inferUserNameFromTable(table);
+    const tableUserName = namedUser || inferUserNameFromSource(sourceName);
     let headerIndex = -1;
     let meta = null;
     for (let r = 0; r < Math.min(matrix.length, 20); r++) {
@@ -3923,6 +3957,7 @@
       const rawTotal = meta.totalCol >= 0 ? parseLoadNumber(row[meta.totalCol]) : null;
       records.push({
         userName,
+        userNameSource: loadRowUserName(row, matrix[headerIndex]) || namedUser ? 'table' : 'file',
         accountNo: meta.accountCol >= 0 ? cleanIdentifier(row[meta.accountCol]) : '',
         contractNo: meta.meterCol >= 0 ? cleanIdentifier(row[meta.meterCol]) : '',
         date,
@@ -3946,7 +3981,8 @@
   function parseWideLoadTable(table, sourceName = '') {
     const matrix = tableToMatrix(table);
     if (!matrix.length) return null;
-    const tableUserName = inferUserNameFromTable(table) || inferUserNameFromSource(sourceName);
+    const namedUser = inferUserNameFromTable(table);
+    const tableUserName = namedUser || inferUserNameFromSource(sourceName);
     const accountNo = inferAccountNoFromTable(table);
     let headerIndex = -1;
     let pointCols = [];
@@ -3987,6 +4023,7 @@
       const pointTotal = round(points.reduce((a, b) => a + Number(b || 0), 0), 6);
       dataRows.push({
         userName: rowUserName || tableUserName,
+        userNameSource: rowUserName || namedUser ? 'table' : 'file',
         accountNo: accountCol >= 0 ? cleanIdentifier(row[accountCol]) : accountNo,
         contractNo: meterCol >= 0 ? cleanIdentifier(row[meterCol]) : '',
         date,
@@ -4031,7 +4068,8 @@
       grouped.get(item.date).push({ mins: item.mins, value: item.value });
     }
     const records = [];
-    const tableUserName = inferUserNameFromTable(table) || inferUserNameFromSource(sourceName);
+    const namedUser = inferUserNameFromTable(table);
+    const tableUserName = namedUser || inferUserNameFromSource(sourceName);
     let duplicatePoints = 0;
     let updatedPoints = 0;
     for (const [date, items] of grouped.entries()) {
@@ -4044,6 +4082,7 @@
       const mwhPoints = points.map((v) => round(Number(v || 0) / 1000, 6));
       records.push({
         userName: tableUserName,
+        userNameSource: namedUser ? 'table' : 'file',
         accountNo: inferAccountNoFromTable(table),
         contractNo: '',
         date,
@@ -4124,7 +4163,8 @@
     const rows = Array.isArray(table?.rows) ? table.rows : [];
     const matrix = tableToMatrix(table);
     if (!rows.length && !matrix.length) return null;
-    const tableUserName = inferUserNameFromTable(table) || inferUserNameFromSource(sourceName);
+    const namedUser = inferUserNameFromTable(table);
+    const tableUserName = namedUser || inferUserNameFromSource(sourceName);
     const accountNo = inferAccountNoFromTable(table);
     const meta = findLongLoadHeaderMeta(matrix);
     if (meta) {
@@ -4145,6 +4185,7 @@
         if (!grouped.has(key)) {
           grouped.set(key, {
             userName,
+            userNameSource: rowUserName || namedUser ? 'table' : 'file',
             accountNo: rowAccount,
             contractNo: meta.meterCol >= 0 ? cleanIdentifier(row[meta.meterCol]) : identityName,
             date,
@@ -4169,6 +4210,7 @@
         const points = normalizeLoadPoints(timedPoints.points, `${table?.name || ''} ${meta.valueHeader || ''}`, sourceName);
         records.push({
           userName: item.userName,
+          userNameSource: item.userNameSource,
           accountNo: item.accountNo || '',
           contractNo: [...item.meterNos].join('、') || item.contractNo || '',
           date: item.date,
@@ -4232,6 +4274,7 @@
       const points = normalizeLoadPoints(rawPoints.length === 96 ? rawPoints : resampleSeries(rawPoints, rawPoints.length > 24 ? 96 : (rawPoints.length === 24 ? 96 : rawPoints.length)), table?.name || '', sourceName);
       records.push({
         userName: tableUserName,
+        userNameSource: namedUser ? 'table' : 'file',
         accountNo,
         contractNo: '',
         date,
