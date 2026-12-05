@@ -2,7 +2,7 @@
   const STORAGE_KEY = 'shanxi-electric-dashboard-v2';
   const DATA_STORAGE_KEY = `${STORAGE_KEY}-data`;
   const UI_STORAGE_KEY = `${STORAGE_KEY}-ui`;
-  const ASSESSMENT_VERSION = '2026.12.05.2';
+  const ASSESSMENT_VERSION = '2026.12.05.3';
   const defaults = window.APP_DATA || {};
   const state = {
     tab: 'longTerm',
@@ -672,19 +672,15 @@
 
   function migrateQuantUserNames() {
     const existing = state.ui.quant3Rows || [];
-    let renamed = 0;
     const aliases = new Map();
-    const rows = existing.map((row) => {
-      const userName = normalizeLegacyQuantUserName(row);
-      if (userName === row.userName) return row;
-      renamed++;
-      aliases.set(row.userName, userName);
-      return { ...row, userName, userNameSource: 'file', originalUserName: row.originalUserName || row.userName };
+    const rows = resolveQuantUserAliases(existing);
+    rows.forEach((row, index) => {
+      if (row.userName !== existing[index].userName) aliases.set(existing[index].userName, row.userName);
     });
-    if (!renamed) return false;
+    if (!aliases.size) return false;
     state.ui.quant3Rows = mergeQuantLoadRecords([], rows).records;
     state.ui.quant3User = aliases.get(state.ui.quant3User) || state.ui.quant3User;
-    state.ui.quant3ImportNotice = `已自动修正 ${aliases.size} 个含月份的旧用户名，按用户归并历史月份并过滤重复时点。`;
+    state.ui.quant3ImportNotice = `已自动修正 ${aliases.size} 个旧用户名，按用户及计量点归并历史月份并过滤重复时点。`;
     persistNow();
     return true;
   }
@@ -692,11 +688,34 @@
   function normalizeLegacyQuantUserName(row) {
     const name = normalizeCellText(row.userName || '');
     // Explicit names read from Excel must retain their original meaning.
-    if (row.userNameSource === 'table') return name;
+    if (row.userNameSource === 'table' || row.userNameSource === 'identity') return name;
     // Only migrate the old filename fallback shape, not arbitrary business names.
-    if (!/(?:(?:\d{4}|\d{2})年)?(?:1[0-2]|0?[1-9])月(?:\d{1,2}日)?曲线(?:数据)?(?:\s*\.?xlsx?)?(?:\s*[（(]\d+[）)])?$/i.test(name)) return name;
+    if (!/(?:(?:\d{4}|\d{2})年)?(?:1[0-2]|0?[1-9])月(?:\d{1,2}日)?(?:用电|负荷)?曲线(?:数据)?(?:\s*\.?xlsx?)?(?:\s*[（(]\d+[）)])?$|曲线(?:数据)?\s*\.?xlsx?$/i.test(name)) return name;
     const normalized = inferUserNameFromSource(`${name}.xlsx`);
     return normalized && !isGenericUserName(normalized) ? normalized : name;
+  }
+
+  function resolveQuantUserAliases(inputRecords) {
+    const rows = (inputRecords || []).map((row) => {
+      const userName = normalizeLegacyQuantUserName(row);
+      return userName === row.userName ? row : { ...row, userName, userNameSource: 'file', originalUserName: row.originalUserName || row.userName };
+    });
+    const knownMeters = new Map();
+    const isExplicitName = (row) => row.userNameSource === 'table' || (!row.userNameSource && /公司|厂|集团|中心/.test(row.userName) && !/曲线|xlsx?$/i.test(row.userName));
+    for (const row of rows) {
+      const meter = normalizeCellText(row.contractNo || '');
+      if (!meter || meter.includes('、') || !isExplicitName(row)) continue;
+      if (!knownMeters.has(meter)) knownMeters.set(meter, []);
+      knownMeters.get(meter).push({ name: row.userName, account: normalizeCellText(row.accountNo || '') });
+    }
+    return rows.map((row) => {
+      if (isExplicitName(row) || row.userNameSource === 'identity') return row;
+      const account = normalizeCellText(row.accountNo || '');
+      const matches = (knownMeters.get(normalizeCellText(row.contractNo || '')) || []).filter((known) => !account || !known.account || account === known.account);
+      const names = [...new Set(matches.map((known) => known.name))];
+      if (names.length !== 1 || names[0] === row.userName) return row;
+      return { ...row, userName: names[0], userNameSource: 'identity', originalUserName: row.originalUserName || row.userName };
+    });
   }
 
   function setImportFeedback(status = '', detail = '', preview = '') {
@@ -1945,6 +1964,9 @@
   }
 
   function mergeQuantLoadRecords(existingRecords, importedRecords) {
+    const resolved = resolveQuantUserAliases([...(existingRecords || []), ...(importedRecords || [])]);
+    importedRecords = resolved.slice((existingRecords || []).length);
+    existingRecords = resolved.slice(0, (existingRecords || []).length);
     const records = new Map();
     let duplicatePoints = 0;
     let updatedPoints = 0;
@@ -3338,7 +3360,7 @@
   async function parseLoadWorkbook(buf, sourceName = '', options = {}) {
     const tables = await readSpreadsheetTables(buf, sourceName);
     const candidates = selectLoadCandidates(tables, sourceName, options);
-    if (!candidates.length) throw new Error('没有识别到可用负荷数据');
+    if (!candidates.length) throw new Error(tables.some(isPivotSummaryTable) ? '仅识别到数据透视或汇总表，请导入含原始负荷明细的工作簿' : '没有识别到可用负荷数据');
     const workbookUserName = inferUserNameFromWorkbook(tables, sourceName);
     const workbookAccountNo = inferAccountNoFromWorkbook(tables);
     const records = candidates.flatMap((candidate) => (candidate.records || []).map((r) => ({
@@ -3349,6 +3371,7 @@
     return {
       headers: candidates[0].headers || defaultLoadHeaders(),
       records,
+      ignoredPivotTables: tables.reduce((sum, table) => sum + (table.pivotRanges?.length || (isPivotSummaryTable(table) ? 1 : 0)), 0),
       duplicatePoints: candidates.reduce((sum, candidate) => sum + (candidate.duplicatePoints || 0), 0),
       updatedPoints: candidates.reduce((sum, candidate) => sum + (candidate.updatedPoints || 0), 0),
       sourceName: candidates.length > 1 ? '多工作表负荷数据' : (isGenericUserName(candidates[0].sourceName) ? workbookUserName : (candidates[0].sourceName || sourceName))
@@ -3402,7 +3425,29 @@
       const file = zip.file(xmlPath);
       if (!file) continue;
       const sheetXml = await file.async('string');
-      tables.push(parseXlsxSheet(sheetXml, sharedStrings, styles, sheet.name, `${workbookXml}\n${appXml}`));
+      const table = parseXlsxSheet(sheetXml, sharedStrings, styles, sheet.name, `${workbookXml}\n${appXml}`);
+      if (table.hasPivotTables) {
+        const sheetRelsPath = xmlPath.replace(/([^/]+)$/, '_rels/$1.rels');
+        const sheetRelsXml = await zip.file(sheetRelsPath)?.async('string');
+        if (sheetRelsXml) {
+          const sheetRelsDoc = new DOMParser().parseFromString(sheetRelsXml, 'application/xml');
+          for (const rel of sheetRelsDoc.querySelectorAll('Relationship')) {
+            if (!/\/pivotTable$/.test(rel.getAttribute('Type') || '')) continue;
+            const parts = (rel.getAttribute('Target') || '').startsWith('/') ? [] : xmlPath.split('/').slice(0, -1);
+            for (const part of (rel.getAttribute('Target') || '').split('/')) {
+              if (part === '..') parts.pop();
+              else if (part && part !== '.') parts.push(part);
+            }
+            const pivotXml = await zip.file(parts.join('/'))?.async('string');
+            if (!pivotXml) continue;
+            const pivotDoc = new DOMParser().parseFromString(pivotXml, 'application/xml');
+            const ref = pivotDoc.querySelector('location')?.getAttribute('ref');
+            const match = ref?.match(/^([A-Z]+)(\d+):([A-Z]+)(\d+)$/i);
+            if (match) table.pivotRanges.push({ r1: Number(match[2]), r2: Number(match[4]), c1: colIndex(match[1]), c2: colIndex(match[3]) });
+          }
+        }
+      }
+      tables.push(table);
     }
     return tables.filter((t) => t.rows.length);
   }
@@ -3452,7 +3497,7 @@
     }
     const rows = matrix.map((row) => matrixRowToObject(row));
     const text = [sheetName, workbookText, ...matrix.flat().map(normalizeCellText)].filter(Boolean).join('\n');
-    return { name: sheetName, rows, matrix, text };
+    return { name: sheetName, rows, matrix, text, hasPivotTables: Boolean(doc.querySelector('pivotTablePart')), pivotRanges: [] };
   }
 
   function decodeXlsxCell(cell, sharedStrings, styles) {
@@ -3710,11 +3755,12 @@
     const base = (parts[parts.length - 1] || '').replace(/\.[^.]+$/, '').replace(/\s*[（(]\d+[）)]$/, '');
     const baseCandidate = base
       .replace(/(?:\s+\.?|\.)xlsx?$/i, '')
+      .replace(/曲线xlsx?$/i, '曲线')
       .replace(/(?:\d{4}|\d{2})\s*年\s*(?:1[0-2]|0?[1-9])\s*月(?:\s*\d{1,2}\s*日)?/g, '')
       .replace(/\d{4}[-_./年]\d{1,2}[-_./月]\d{1,2}.*$/g, '')
       .replace(/(?:19|20)\d{2}[-_.](?:1[0-2]|0?[1-9])(?=$|[^\d])/g, '')
       .replace(/(^|[^\d])(?:1[0-2]|0?[1-9])\s*月/g, '$1')
-      .replace(/(?:用电明细|曲线(?:数据)?|负荷数据)+$/g, '')
+      .replace(/(?:用电明细|(?:用电|负荷)?曲线(?:数据)?|负荷数据)+$/g, '')
       .replace(/^[\s_.-]+|[\s_.-]+$/g, '');
     if (baseCandidate && !/^曲线导出|^导入|^sheet/i.test(baseCandidate)) return baseCandidate;
     for (let i = parts.length - 2; i >= 0; i--) {
@@ -3891,11 +3937,63 @@
     return selectLoadCandidates(tables, sourceName)[0] || null;
   }
 
+  function isPivotSummaryTable(table) {
+    return Boolean(table?.hasPivotTables || table?.pivotRanges?.length || tableToMatrix(table).slice(0, 30).some((row) =>
+      (row || []).some((value) => /^(?:求和项\s*[:：]|计数项\s*[:：]|行标签$|列标签$|sum of\s|count of\s|row labels$|column labels$)/i.test(normalizeCellText(value)))
+    ));
+  }
+
+  function prepareLoadTable(table) {
+    let matrix = tableToMatrix(table);
+    if (table.pivotRanges?.length) {
+      // Exclude only the pivot cells; raw data elsewhere on the same sheet survives.
+      matrix = matrix.map((row, index) => {
+        const copy = (row || []).slice();
+        for (const range of table.pivotRanges) {
+          if (index + 1 < range.r1 || index + 1 > range.r2) continue;
+          for (let col = range.c1; col <= range.c2; col++) copy[col - 1] = null;
+        }
+        return copy;
+      });
+    } else if (isPivotSummaryTable(table)) return null;
+    const labels = Array.from({ length: matrix.length }, (_, row) => matrix[row]?.[0]);
+    const dateRow = findHeaderColumn(labels, /^(日期|用电日期|数据日期)$/);
+    if (dateRow >= 0 && labels.filter(isTimeLabel).length >= 24) {
+      const columns = [];
+      for (let col = 1; col < (matrix[dateRow] || []).length; col++) {
+        const value = matrix[dateRow][col];
+        if (isDateLikeValue(value) && /^\d{4}-\d{2}-\d{2}$/.test(parseDateMaybe(value))) columns.push(col);
+      }
+      if (columns.length) matrix = [labels, ...columns.map((col) => labels.map((_, row) => matrix[row]?.[col] ?? null))];
+    }
+    const aliases = {
+      members_name: '市场成员名称', cons_no: '户号', measure_id: '计量点',
+      run_date: '日期', is_signed: '当前日期是否签约', unit_name: '所属交易单元名称', sum_power: '日合计值'
+    };
+    let loadUnit = table.loadUnit || '';
+    for (let r = 0; r < Math.min(matrix.length, 30); r++) {
+      const row = matrix[r] || [];
+      const fields = row.map((value) => normalizeCellText(value).toLowerCase());
+      if (!fields.includes('run_date') || !fields.includes('sum_power') || fields.filter((field) => /^v(?:[01]\d|2[0-3])(?:00|15|30|45)$|^v2400$/.test(field)).length < 24) continue;
+      matrix = matrix.slice();
+      matrix[r] = row.map((value) => {
+        const field = normalizeCellText(value).toLowerCase();
+        if (aliases[field]) return aliases[field];
+        const time = field.match(/^v((?:[01]\d|2[0-3])(?:00|15|30|45)|2400)$/);
+        return time ? `${time[1].slice(0, 2)}:${time[1].slice(2)}` : value;
+      });
+      // The sum_power / vHHmm market-energy export stores MWh, as in its
+      // standard "电量(MWh)" long-form representation. Do not infer units by size.
+      loadUnit = 'MWh';
+      break;
+    }
+    return { ...table, matrix, rows: matrix.map((row) => matrixRowToObject(row || [])), loadUnit };
+  }
+
   function selectLoadCandidates(tables, sourceName = '', options = {}) {
-    const preferred = (tables || []).filter((table) => /15min/i.test(String(table?.name || '')));
-    const scanTables = preferred.length ? preferred : (tables || []);
+    const loadTables = (tables || []).map(prepareLoadTable).filter(Boolean);
     const candidates = [];
-    for (const table of scanTables) {
+    for (const table of loadTables) {
       let best = null;
       const canonical = parseCanonicalLoadTable(table, sourceName);
       if (canonical && (!best || canonical.score > best.score)) best = canonical;
@@ -3905,9 +4003,11 @@
       if (interval && (!best || interval.score > best.score)) best = interval;
       const long = parseLongLoadTable(table, sourceName, options);
       if (long && (!best || long.score > best.score)) best = long;
-      if (best) candidates.push(best);
+      if (best) candidates.push({ ...best, sourceSheetName: table.name });
     }
-    return options.deduplicate ? candidates : candidates.sort((a, b) => Number(b.score || 0) - Number(a.score || 0));
+    const preferred = candidates.filter((candidate) => /15min/i.test(String(candidate.sourceSheetName || '')));
+    const selected = preferred.length ? preferred : candidates;
+    return options.deduplicate ? selected : selected.sort((a, b) => Number(b.score || 0) - Number(a.score || 0));
   }
 
   function parseCanonicalLoadTable(table, sourceName = '') {
@@ -3952,7 +4052,7 @@
       if (!date) continue;
       const extracted = extractWideLoadPoints(row, meta.pointCols, matrix[headerIndex]);
       if (extracted.validCount < Math.max(24, Math.floor(meta.pointCols.length * 0.5))) continue;
-      const points = normalizeLoadPoints(extracted.points, table?.name || '', sourceName);
+      const points = normalizeLoadPoints(extracted.points, `${table?.name || ''} ${table?.loadUnit || ''}`, sourceName);
       const pointTotal = round(points.reduce((a, b) => a + Number(b || 0), 0), 6);
       const rawTotal = meta.totalCol >= 0 ? parseLoadNumber(row[meta.totalCol]) : null;
       records.push({
@@ -3988,6 +4088,9 @@
     let pointCols = [];
     for (let r = 0; r < Math.min(matrix.length, 12); r++) {
       const row = matrix[r] || [];
+      // Numeric readings (especially a zero meter's total and 96 zeros) can
+      // resemble Excel time serials, but a row containing dates is data, not a header.
+      if (row.some(isDateLikeValue)) continue;
       const cols = [];
       row.forEach((v, idx) => { if (isLoadPointHeader(v)) cols.push(idx); });
       if (cols.length > pointCols.length) {
@@ -4018,7 +4121,7 @@
       if (/^总计|合计$/i.test(rowUserName)) continue;
       const extracted = extractWideLoadPoints(row, pointCols, matrix[headerIndex]);
       if (extracted.validCount < Math.max(8, Math.floor(pointCols.length * 0.5))) continue;
-      const points = normalizeLoadPoints(extracted.points, table?.name || '', sourceName);
+      const points = normalizeLoadPoints(extracted.points, `${table?.name || ''} ${table?.loadUnit || ''}`, sourceName);
       const total = totalCol >= 0 ? parseLoadNumber(row[totalCol]) : null;
       const pointTotal = round(points.reduce((a, b) => a + Number(b || 0), 0), 6);
       dataRows.push({
@@ -4639,10 +4742,15 @@
     const rows = [];
     const matrix = [];
     const merged = [];
+    const pivotRanges = [];
     let currentRow = -1;
     let maxCol = 0;
     for (let i = 0; i < records.length; i++) {
       const rec = records[i];
+      // SXVIEW identifies the occupied area of a BIFF8 PivotTable (zero-based).
+      if (rec.op === 0x00b0 && rec.data.length >= 8) {
+        pivotRanges.push({ r1: rec.dataView.getUint16(0, true) + 1, r2: rec.dataView.getUint16(2, true) + 1, c1: rec.dataView.getUint16(4, true) + 1, c2: rec.dataView.getUint16(6, true) + 1 });
+      }
       if (rec.op === 0x0809 || rec.op === 0x000a) continue;
       if (rec.op === 0x0085) continue;
       if (rec.op === 0x00e5) {
@@ -4709,7 +4817,7 @@
       if (Object.keys(obj).length) rows.push(obj);
     }
     const text = [sheetName, sourceName, ...matrix.flat().map(normalizeCellText)].filter(Boolean).join('\n');
-    return { name: sheetName, rows, matrix, text };
+    return { name: sheetName, rows, matrix, text, hasPivotTables: pivotRanges.length > 0, pivotRanges };
   }
 
   function decodeRkValue(raw) {
@@ -5590,7 +5698,8 @@
       state.ui[keys.rows] = combined.records;
       const duplicatePoints = combined.duplicatePoints + results.reduce((sum, result) => sum + (result.duplicatePoints || 0), 0);
       const updatedPoints = combined.updatedPoints + results.reduce((sum, result) => sum + (result.updatedPoints || 0), 0);
-      state.ui.quant3ImportNotice = `已导入 ${results.filter((result) => !result.error).length} 个文件，过滤 ${duplicatePoints} 个重复时点。不同计量点分别保留并汇总。${updatedPoints ? `同一计量点有 ${updatedPoints} 个时点电量不一致，已采用后导入的非空值。` : ''}`;
+      const ignoredPivotTables = results.reduce((sum, result) => sum + (result.ignoredPivotTables || 0), 0);
+      state.ui.quant3ImportNotice = `已导入 ${results.filter((result) => !result.error).length} 个文件，过滤 ${duplicatePoints} 个重复时点。${ignoredPivotTables ? `已忽略 ${ignoredPivotTables} 个数据透视汇总区域。` : ''}不同计量点分别保留并汇总。${updatedPoints ? `同一计量点有 ${updatedPoints} 个时点电量不一致，已采用后导入的非空值。` : ''}`;
       const firstGroup = quantAnalysisGroups(kind)[0];
       if (firstGroup) {
         state.ui[keys.user] = firstGroup.userName;
