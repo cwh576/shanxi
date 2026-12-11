@@ -2,7 +2,7 @@
   const STORAGE_KEY = 'shanxi-electric-dashboard-v2';
   const DATA_STORAGE_KEY = `${STORAGE_KEY}-data`;
   const UI_STORAGE_KEY = `${STORAGE_KEY}-ui`;
-  const ASSESSMENT_VERSION = '2026.12.05.3';
+  const ASSESSMENT_VERSION = '2026.12.11.1';
   const defaults = window.APP_DATA || {};
   const state = {
     tab: 'longTerm',
@@ -1986,6 +1986,10 @@
       if (!records.has(key)) records.set(key, { ...row, userName, accountNo, contractNo, date, points: Array(96).fill(0), pointMask: Array(96).fill(false) });
       const item = records.get(key);
       if (row.userNameSource) item.userNameSource = row.userNameSource;
+      if (row.powerUnit) {
+        item.powerUnit = row.powerUnit;
+        item.sampleMinutes = row.sampleMinutes;
+      }
       for (let i = 0; i < 96; i++) {
         if (row.pointMask && !row.pointMask[i]) continue;
         const value = Number(points[i]);
@@ -3696,7 +3700,7 @@
   function extractWideLoadPoints(row, pointCols, headerRow) {
     const timed = pointCols.map((c) => ({ mins: parseTimeMinutes(headerRow?.[c]), value: parseLoadNumber(row?.[c]) }));
     const mapped = build96FromTimedPairs(timed);
-    if (mapped.validCount >= Math.max(8, Math.floor(pointCols.length * 0.5))) return mapped;
+    if (mapped.validCount >= Math.max(8, Math.floor(pointCols.length * 0.5))) return { ...mapped, sampleMinutes: timedLoadInterval(timed) };
     const raw = pointCols.map((c) => parseLoadNumber(row?.[c])).filter((v) => Number.isFinite(v));
     return { points: resampleSeries(raw, 96), validCount: raw.length };
   }
@@ -3724,23 +3728,37 @@
     return 0;
   }
 
-  function normalizeLoadPoints(points, tableName = '', sourceName = '') {
+  function loadMeasurementUnit(text = '') {
+    const hint = normalizeCellText(text).toLowerCase();
+    if (/(^|[^a-z])mwh([^a-z]|$)|兆瓦时/.test(hint)) return 'MWh';
+    if (/(^|[^a-z])kwh([^a-z]|$)|千瓦时|度电/.test(hint)) return 'kWh';
+    if (/(^|[^a-z])mw([^a-z]|$)|兆瓦(?!时)/.test(hint)) return 'MW';
+    if (/(^|[^a-z])kw([^a-z]|$)|千瓦(?!时)/.test(hint)) return 'kW';
+    return '';
+  }
+
+  function timedLoadInterval(pairs, hint = '') {
+    const minutes = [...new Set((pairs || []).map((pair) => pair.mins).filter(Number.isFinite))].sort((a, b) => a - b);
+    const gaps = minutes.slice(1).map((value, index) => value - minutes[index]).filter((value) => value > 0 && value <= 60);
+    return gaps.length ? Math.min(...gaps) : (inferLoadIntervalMinutes(hint) || 15);
+  }
+
+  function normalizeLoadPoints(points, tableName = '', sourceName = '', sampleMinutes = 15) {
     const source = Array.isArray(points) ? points : [];
     const nums = source.map((v) => Number(v)).filter((v) => Number.isFinite(v));
     if (!nums.length) return [];
     const max = Math.max(...nums);
     const median = nums.slice().sort((a, b) => a - b)[Math.floor(nums.length / 2)] ?? 0;
     const mean = nums.reduce((a, b) => a + b, 0) / nums.length;
-    const hint = `${tableName} ${sourceName}`.toLowerCase();
-    const explicitMwh = /mwh|兆瓦时/.test(hint);
-    const explicitKwh = /kwh|千瓦时/.test(hint);
-    const explicitKw = /(^|[^a-z])kw([^a-z]|$)|千瓦/.test(hint);
+    // A measurement column's unit takes precedence over hints in a file name.
+    const unit = loadMeasurementUnit(tableName) || loadMeasurementUnit(sourceName);
     const magnitudeLooksKwh = max > 100 || median > 20 || mean > 20;
-    const shouldScale = !explicitMwh && (explicitKwh || explicitKw || magnitudeLooksKwh);
+    const hours = sampleMinutes / 60;
+    const factor = unit === 'kW' ? hours / 1000 : unit === 'MW' ? hours : unit === 'MWh' ? 1 : unit === 'kWh' || magnitudeLooksKwh ? 1 / 1000 : 1;
     const out = source.map((v) => {
       const n = Number(v);
       if (!Number.isFinite(n)) return 0;
-      return shouldScale ? round(n / 1000, 6) : round(n, 6);
+      return round(n * factor, 6);
     });
     return out;
   }
@@ -4052,7 +4070,9 @@
       if (!date) continue;
       const extracted = extractWideLoadPoints(row, meta.pointCols, matrix[headerIndex]);
       if (extracted.validCount < Math.max(24, Math.floor(meta.pointCols.length * 0.5))) continue;
-      const points = normalizeLoadPoints(extracted.points, `${table?.name || ''} ${table?.loadUnit || ''}`, sourceName);
+      const unitHint = table.loadUnit || matrix.slice(0, headerIndex + 1).map((row) => (row || []).join(' ')).join(' ');
+      const powerUnit = loadMeasurementUnit(unitHint);
+      const points = normalizeLoadPoints(extracted.points, `${unitHint} ${table?.name || ''}`, sourceName, extracted.sampleMinutes || 15);
       const pointTotal = round(points.reduce((a, b) => a + Number(b || 0), 0), 6);
       const rawTotal = meta.totalCol >= 0 ? parseLoadNumber(row[meta.totalCol]) : null;
       records.push({
@@ -4065,6 +4085,8 @@
         meterType: meta.unitCol >= 0 ? normalizeCellText(row[meta.unitCol]) : '',
         dailyTotal: chooseLoadDailyTotal(rawTotal, pointTotal),
         pointMask: extracted.pointMask,
+        powerUnit: /^(kW|MW)$/.test(powerUnit) ? powerUnit : undefined,
+        sampleMinutes: extracted.sampleMinutes,
         points
       });
     }
@@ -4121,7 +4143,9 @@
       if (/^总计|合计$/i.test(rowUserName)) continue;
       const extracted = extractWideLoadPoints(row, pointCols, matrix[headerIndex]);
       if (extracted.validCount < Math.max(8, Math.floor(pointCols.length * 0.5))) continue;
-      const points = normalizeLoadPoints(extracted.points, `${table?.name || ''} ${table?.loadUnit || ''}`, sourceName);
+      const unitHint = table.loadUnit || matrix.slice(0, headerIndex + 1).map((row) => (row || []).join(' ')).join(' ');
+      const powerUnit = loadMeasurementUnit(unitHint);
+      const points = normalizeLoadPoints(extracted.points, `${unitHint} ${table?.name || ''}`, sourceName, extracted.sampleMinutes || 15);
       const total = totalCol >= 0 ? parseLoadNumber(row[totalCol]) : null;
       const pointTotal = round(points.reduce((a, b) => a + Number(b || 0), 0), 6);
       dataRows.push({
@@ -4134,6 +4158,8 @@
         meterType: unitCol >= 0 ? normalizeCellText(row[unitCol]) : '',
         dailyTotal: chooseLoadDailyTotal(total, pointTotal),
         pointMask: extracted.pointMask,
+        powerUnit: /^(kW|MW)$/.test(powerUnit) ? powerUnit : undefined,
+        sampleMinutes: extracted.sampleMinutes,
         points
       });
     }
@@ -4177,12 +4203,16 @@
     let updatedPoints = 0;
     for (const [date, items] of grouped.entries()) {
       items.sort((a, b) => a.mins - b.mins);
-      const timed = build96FromTimedPairs(items, { preferExactTime: true, deduplicate: options.deduplicate });
+      const unitHint = `${matrix[0]?.[valueCol] || ''} ${table.loadUnit || ''} ${table.name || ''}`;
+      const sourceUnit = loadMeasurementUnit(unitHint) || 'kWh';
+      const powerUnit = /^(kW|MW)$/.test(sourceUnit) ? sourceUnit : undefined;
+      const sampleMinutes = timedLoadInterval(items, table.name || '');
+      const timed = build96FromTimedPairs(items, { preferExactTime: !powerUnit, deduplicate: options.deduplicate });
       const points = timed.points;
       duplicatePoints += timed.duplicatePoints || 0;
       updatedPoints += timed.updatedPoints || 0;
       if (points.length < 96) continue;
-      const mwhPoints = points.map((v) => round(Number(v || 0) / 1000, 6));
+      const mwhPoints = normalizeLoadPoints(points, sourceUnit, sourceName, sampleMinutes);
       records.push({
         userName: tableUserName,
         userNameSource: namedUser ? 'table' : 'file',
@@ -4193,6 +4223,8 @@
         meterType: '',
         dailyTotal: round(mwhPoints.reduce((a, b) => a + Number(b || 0), 0), 6),
         pointMask: timed.pointMask,
+        powerUnit,
+        sampleMinutes,
         points: mwhPoints
       });
     }
@@ -4262,7 +4294,6 @@
   }
 
   function parseLongLoadTable(table, sourceName = '', options = {}) {
-    if (/15min/i.test(String(table?.name || ''))) return null;
     const rows = Array.isArray(table?.rows) ? table.rows : [];
     const matrix = tableToMatrix(table);
     if (!rows.length && !matrix.length) return null;
@@ -4306,11 +4337,15 @@
       let updatedPoints = 0;
       for (const item of grouped.values()) {
         item.items.sort((a, b) => a.mins - b.mins);
-        const timedPoints = build96FromTimedPairs(item.items, { startAtTime: tableTimeStartsAtZero, preferExactTime: true, deduplicate: options.deduplicate });
+        const sampleMinutes = timedLoadInterval(item.items, table?.name || '');
+        const unitHint = `${meta.valueHeader || ''} ${table?.loadUnit || ''} ${table?.name || ''}`;
+        const powerUnit = loadMeasurementUnit(unitHint);
+        const isPower = /^(kW|MW)$/.test(powerUnit);
+        const timedPoints = build96FromTimedPairs(item.items, { startAtTime: tableTimeStartsAtZero, preferExactTime: !isPower, deduplicate: options.deduplicate });
         if (timedPoints.validCount < (options.deduplicate ? 1 : 24)) continue;
         duplicatePoints += timedPoints.duplicatePoints || 0;
         updatedPoints += timedPoints.updatedPoints || 0;
-        const points = normalizeLoadPoints(timedPoints.points, `${table?.name || ''} ${meta.valueHeader || ''}`, sourceName);
+        const points = normalizeLoadPoints(timedPoints.points, unitHint, sourceName, sampleMinutes);
         records.push({
           userName: item.userName,
           userNameSource: item.userNameSource,
@@ -4321,6 +4356,8 @@
           meterType: '',
           dailyTotal: round(points.reduce((a, b) => a + Number(b || 0), 0), 6),
           pointMask: timedPoints.pointMask,
+          powerUnit: isPower ? powerUnit : undefined,
+          sampleMinutes,
           points
         });
       }
@@ -4367,6 +4404,10 @@
     let updatedPoints = 0;
     for (const [date, items] of grouped.entries()) {
       items.sort((a, b) => a.mins - b.mins);
+      const valueHeader = rows.slice(0, 8).map((row) => normalizeCellText(row[colName(valueCol)])).find((text) => loadMeasurementUnit(text)) || '';
+      const unitHint = `${valueHeader} ${table?.loadUnit || ''} ${table?.name || ''}`;
+      const powerUnit = loadMeasurementUnit(unitHint);
+      const sampleMinutes = timedLoadInterval(items, table?.name || '');
       const timedPoints = build96FromTimedPairs(items, { preferExactTime: /15min/i.test(String(table?.name || '')), deduplicate: options.deduplicate });
       duplicatePoints += timedPoints.duplicatePoints || 0;
       updatedPoints += timedPoints.updatedPoints || 0;
@@ -4374,7 +4415,7 @@
       const expectedPoints = Number.isFinite(interval) ? 1440 / interval : rawPoints.length;
       const availablePoints = timedPoints.validCount || rawPoints.length;
       if (expectedPoints > 1 && availablePoints < expectedPoints * 0.75) continue;
-      const points = normalizeLoadPoints(rawPoints.length === 96 ? rawPoints : resampleSeries(rawPoints, rawPoints.length > 24 ? 96 : (rawPoints.length === 24 ? 96 : rawPoints.length)), table?.name || '', sourceName);
+      const points = normalizeLoadPoints(rawPoints.length === 96 ? rawPoints : resampleSeries(rawPoints, rawPoints.length > 24 ? 96 : (rawPoints.length === 24 ? 96 : rawPoints.length)), unitHint, sourceName, sampleMinutes);
       records.push({
         userName: tableUserName,
         userNameSource: namedUser ? 'table' : 'file',
@@ -4385,6 +4426,8 @@
         meterType: '',
         dailyTotal: round(points.reduce((a, b) => a + Number(b || 0), 0), 6),
         pointMask: timedPoints.validCount >= 8 ? timedPoints.pointMask : undefined,
+        powerUnit: /^(kW|MW)$/.test(powerUnit) ? powerUnit : undefined,
+        sampleMinutes,
         points
       });
     }
@@ -5699,7 +5742,8 @@
       const duplicatePoints = combined.duplicatePoints + results.reduce((sum, result) => sum + (result.duplicatePoints || 0), 0);
       const updatedPoints = combined.updatedPoints + results.reduce((sum, result) => sum + (result.updatedPoints || 0), 0);
       const ignoredPivotTables = results.reduce((sum, result) => sum + (result.ignoredPivotTables || 0), 0);
-      state.ui.quant3ImportNotice = `已导入 ${results.filter((result) => !result.error).length} 个文件，过滤 ${duplicatePoints} 个重复时点。${ignoredPivotTables ? `已忽略 ${ignoredPivotTables} 个数据透视汇总区域。` : ''}不同计量点分别保留并汇总。${updatedPoints ? `同一计量点有 ${updatedPoints} 个时点电量不一致，已采用后导入的非空值。` : ''}`;
+      const powerConversions = [...new Set(merged.filter((row) => row.powerUnit).map((row) => `${row.powerUnit} 功率按 ${row.sampleMinutes} 分钟间隔`))];
+      state.ui.quant3ImportNotice = `已导入 ${results.filter((result) => !result.error).length} 个文件，过滤 ${duplicatePoints} 个重复时点。${ignoredPivotTables ? `已忽略 ${ignoredPivotTables} 个数据透视汇总区域。` : ''}${powerConversions.length ? `已将 ${powerConversions.join('、')}换算为 MWh 电量。` : ''}不同计量点分别保留并汇总。${updatedPoints ? `同一计量点有 ${updatedPoints} 个时点电量不一致，已采用后导入的非空值。` : ''}`;
       const firstGroup = quantAnalysisGroups(kind)[0];
       if (firstGroup) {
         state.ui[keys.user] = firstGroup.userName;
